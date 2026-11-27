@@ -71,11 +71,8 @@ pub mod swap_contract {
                 return Err(ContractError::SelfTransfer);
             }
 
-            token::Client::new(&env, &offered_key).transfer(
-                &proposer,
-                &env.current_contract_address(),
-                &offered_amount,
-            );
+            common::token::transfer_in_checked(&env, &offered_key, &proposer, offered_amount)
+                .map_err(|_| ContractError::UnsupportedToken)?;
 
             let id: u32 = env.storage().instance().get(&SwapKey::NextId).unwrap_or(0) + 1;
             env.storage().instance().set(&SwapKey::NextId, &id);
@@ -127,16 +124,22 @@ pub mod swap_contract {
             env.storage()
                 .persistent()
                 .remove(&SwapKey::Proposal(proposal_id));
-            token::Client::new(&env, &p.requested_key).transfer(
+            common::token::transfer_checked(
+                &env,
+                &p.requested_key,
                 &p.counterparty,
                 &p.proposer,
-                &p.requested_amount,
-            );
-            token::Client::new(&env, &p.offered_key).transfer(
+                p.requested_amount,
+            )
+            .map_err(|_| ContractError::UnsupportedToken)?;
+            common::token::transfer_checked(
+                &env,
+                &p.offered_key,
                 &env.current_contract_address(),
                 &p.counterparty,
-                &p.offered_amount,
-            );
+                p.offered_amount,
+            )
+            .map_err(|_| ContractError::UnsupportedToken)?;
 
             emit(
                 &env,
@@ -273,11 +276,8 @@ pub mod key_dividend_contract {
                 return Err(ContractError::NoKeyHolders);
             }
 
-            token::Client::new(&env, &token).transfer(
-                &creator,
-                &env.current_contract_address(),
-                &total_amount,
-            );
+            common::token::transfer_in_checked(&env, &token, &creator, total_amount)
+                .map_err(|_| ContractError::UnsupportedToken)?;
 
             store.set(&KeyDividendKey::NextId(key_id.clone()), &id);
             store.set(
@@ -358,11 +358,14 @@ pub mod key_dividend_contract {
             let store = env.storage().persistent();
             store.set(&claimed_slot, &true);
             store.set(&KeyDividendKey::Dividend(key_id.clone(), dividend_id), &d);
-            token::Client::new(&env, &d.token).transfer(
+            common::token::transfer_checked(
+                &env,
+                &d.token,
                 &env.current_contract_address(),
                 &wallet,
-                &share,
-            );
+                share,
+            )
+            .map_err(|_| ContractError::UnsupportedToken)?;
             emit(
                 &env,
                 "dividend_claimed",
@@ -546,11 +549,8 @@ pub mod stream_contract {
             }
             let mut s = Self::stream_info(env.clone(), stream_id)?;
             let token: Address = env.storage().instance().get(&StreamKey::Token).unwrap();
-            token::Client::new(&env, &token).transfer(
-                &payer,
-                &env.current_contract_address(),
-                &amount,
-            );
+            common::token::transfer_in_checked(&env, &token, &payer, amount)
+                .map_err(|_| ContractError::UnsupportedToken)?;
             s.funded += amount;
             s.cap = s.cap.max(s.funded);
             env.storage()
@@ -589,11 +589,14 @@ pub mod stream_contract {
                 .persistent()
                 .set(&StreamKey::Stream(stream_id), &s);
             let token: Address = env.storage().instance().get(&StreamKey::Token).unwrap();
-            token::Client::new(&env, &token).transfer(
+            common::token::transfer_checked(
+                &env,
+                &token,
                 &env.current_contract_address(),
                 &creator,
-                &amount,
-            );
+                amount,
+            )
+            .map_err(|_| ContractError::UnsupportedToken)?;
             emit(&env, "stream_withdrawn", stream_id, (creator, amount));
             Ok(())
         }

@@ -576,3 +576,68 @@ fn test_multiple_airdrops_get_distinct_ids_and_independent_snapshots() {
     assert_eq!(client.claim_airdrop(&first, &alice), REWARD_TOTAL);
     assert_eq!(client.claim_airdrop(&second, &alice), REWARD_TOTAL);
 }
+
+#[test]
+fn test_airdrop_distribution_and_claim_non_standard_tokens() {
+    use test_utils::mock_tokens::{
+        FeeOnTransferToken, NoOpTransferToken, PanickingToken, RebasingToken, UnusualDecimalToken,
+    };
+
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, mock, _, contract_id) = setup(&env);
+
+    let key_id = Address::generate(&env);
+    let alice = Address::generate(&env);
+    setup_holders(&env, &mock, &key_id, &[(alice.clone(), 100)]);
+    let funder = key_id.clone();
+
+    // 1. Fee-on-transfer rejected on distribution before accounting updates
+    let (fot, fot_addr) = FeeOnTransferToken::register(&env);
+    fot.mint(&funder, &10_000);
+    assert_eq!(
+        client.try_create_airdrop(&key_id, &funder, &fot_addr, &1_000),
+        Err(Ok(ContractError::UnsupportedToken))
+    );
+
+    // 2. Rebasing slip rejected on distribution
+    let (rbs, rbs_addr) = RebasingToken::register(&env);
+    rbs.mint(&funder, &10_000);
+    rbs.set_transfer_slip_bps(&100);
+    assert_eq!(
+        client.try_create_airdrop(&key_id, &funder, &rbs_addr, &1_000),
+        Err(Ok(ContractError::UnsupportedToken))
+    );
+
+    // 3. No-op transfer rejected on distribution
+    let (noop, noop_addr) = NoOpTransferToken::register(&env);
+    noop.mint(&funder, &10_000);
+    assert_eq!(
+        client.try_create_airdrop(&key_id, &funder, &noop_addr, &1_000),
+        Err(Ok(ContractError::UnsupportedToken))
+    );
+
+    // 4. Panicking token leaves state unchanged
+    let (pnc, pnc_addr) = PanickingToken::register(&env);
+    pnc.mint(&funder, &10_000);
+    assert!(client
+        .try_create_airdrop(&key_id, &funder, &pnc_addr, &1_000)
+        .is_err());
+
+    // 5. Unusual decimals succeed on distribution and claim
+    let (udec, udec_addr) = UnusualDecimalToken::register(&env, 2);
+    udec.mint(&funder, &10_000);
+    let id = client.create_airdrop(&key_id, &funder, &udec_addr, &1_000);
+    assert_eq!(udec.balance(&contract_id), 1_000);
+    assert_eq!(client.claim_airdrop(&id, &alice), 1_000);
+    assert_eq!(udec.balance(&alice), 1_000);
+
+    // 6. Claim rejects fee-on-transfer if fee enabled post-creation
+    fot.set_fee_bps(&0);
+    let fot_id = client.create_airdrop(&key_id, &funder, &fot_addr, &1_000);
+    fot.set_fee_bps(&1_000);
+    assert_eq!(
+        client.try_claim_airdrop(&fot_id, &alice),
+        Err(Ok(ContractError::UnsupportedToken))
+    );
+}

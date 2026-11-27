@@ -50,6 +50,8 @@ pub enum ContractError {
     Overflow = 9,
     /// The key had no holders with a non-zero balance at the snapshot block.
     NoHolders = 10,
+    /// The reward token delivered an unexpected amount or is unsupported (#1327).
+    UnsupportedToken = 11,
 }
 
 // ── Storage keys ──────────────────────────────────────────────────────────────
@@ -303,11 +305,8 @@ impl HolderRewardsContract {
 
         // Fund the airdrop: pull the reward tokens from the funder into this
         // contract so claims can be paid out from the escrowed balance.
-        TokenClient::new(&env, &reward_token).transfer(
-            &caller,
-            &env.current_contract_address(),
-            &total_amount,
-        );
+        common::token::transfer_in_checked(&env, &reward_token, &caller, total_amount)
+            .map_err(|_| ContractError::UnsupportedToken)?;
 
         let next_id = airdrop_id.checked_add(1).ok_or(ContractError::Overflow)?;
         env.storage()
@@ -376,11 +375,14 @@ impl HolderRewardsContract {
             .ok_or(ContractError::Overflow)?;
         write_airdrop(&env, &airdrop);
 
-        TokenClient::new(&env, &airdrop.reward_token).transfer(
+        common::token::transfer_checked(
+            &env,
+            &airdrop.reward_token,
             &env.current_contract_address(),
             &caller,
-            &amount,
-        );
+            amount,
+        )
+        .map_err(|_| ContractError::UnsupportedToken)?;
 
         env.events().publish(
             events::airdrop_claimed_topics(&env, &airdrop.key_id, &caller),

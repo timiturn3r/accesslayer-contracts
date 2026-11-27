@@ -461,6 +461,8 @@ pub enum ContractError {
     InvalidWeights = 176,
     NoticePeriodActive = 177,
     CyclicReferral = 178,
+    /// Inbound or outbound token transfer delivered an unexpected amount or is not allowlisted (#1327).
+    UnsupportedToken = 184,
 }
 
 impl ContractError {
@@ -7334,6 +7336,8 @@ pub enum BondError {
     TreasuryNotConfigured = 12,
     /// A key has already traded and can no longer make its initial bond deposit.
     AlreadyTrading = 13,
+    /// The bond token delivered an unexpected amount or is not allowlisted (#1327).
+    UnsupportedToken = 14,
 }
 
 /// Errors raised by [`CreatorKeysContract::atomic_swap`].
@@ -24109,6 +24113,60 @@ impl CreatorKeysContract {
         multi_asset_payment::get_base_reserve(&env)
     }
 
+    // --- Token allowlist & checked-transfer payment paths (#1327) ---
+    pub fn allowlist_token(env: Env, admin: Address, token: Address) -> Result<(), ContractError> {
+        multi_asset_payment::allowlist_token(&env, &admin, &token)
+    }
+
+    pub fn remove_allowlisted_token(
+        env: Env,
+        admin: Address,
+        token: Address,
+    ) -> Result<(), ContractError> {
+        multi_asset_payment::remove_allowlisted_token(&env, &admin, &token)
+    }
+
+    pub fn is_token_allowlisted(env: Env, token: Address) -> bool {
+        multi_asset_payment::is_token_allowlisted(&env, &token)
+    }
+
+    pub fn configure_vetted_payment_asset(
+        env: Env,
+        admin: Address,
+        token: Address,
+        decimals: u32,
+        rate_oracle: Address,
+    ) -> Result<(), ContractError> {
+        multi_asset_payment::configure_vetted_payment_asset(
+            &env,
+            &admin,
+            &token,
+            decimals,
+            &rate_oracle,
+        )
+    }
+
+    pub fn buy_with_token(
+        env: Env,
+        buyer: Address,
+        key_id: Address,
+        amount: u32,
+        token: Address,
+        max_pay: i128,
+    ) -> Result<u32, ContractError> {
+        multi_asset_payment::buy_with_token(&env, &buyer, &key_id, amount, &token, max_pay)
+    }
+
+    pub fn sell_with_token(
+        env: Env,
+        seller: Address,
+        key_id: Address,
+        token: Address,
+        min_receive: i128,
+    ) -> Result<i128, ContractError> {
+        multi_asset_payment::sell_with_token(&env, &seller, &key_id, &token, min_receive)
+    }
+
     /// Redeems an event pass for `holder`.
     ///
     /// Checks that the holder's available balance is at least `min_balance`,
@@ -27220,5 +27278,7 @@ mod test_issue_1172;
 mod test_issue_1177;
 #[cfg(test)]
 mod test_issue_1259;
+#[cfg(test)]
+mod test_issue_1327;
 #[cfg(test)]
 mod test_issues_1072_1186_1250_1251;

@@ -44,6 +44,7 @@ pub enum MultiAssetDataKey {
     AssetStalenessThreshold(Address),
     AssetReserve(Address),
     BaseReserve,
+    TokenAllowlist(Address),
 }
 
 pub const PAYMENT_ASSET_ADDED_EVENT: &str = "payment_asset_added";
@@ -128,17 +129,18 @@ pub fn add_payment_asset(
     decimals: u32,
     rate_oracle: &Address,
 ) -> Result<(), ContractError> {
-    admin.require_auth();
-    let configured_admin: Address = env
-        .storage()
-        .persistent()
-        .get(&crate::constants::storage::ADMIN_ADDRESS)
-        .ok_or(ContractError::Unauthorized)?;
-    if *admin != configured_admin {
-        return Err(ContractError::Unauthorized);
-    }
+    require_admin(env, admin)?;
+    add_payment_asset_inner(env, admin, token, decimals, rate_oracle)
+}
 
-    if decimals == 0 || decimals > 24 {
+fn add_payment_asset_inner(
+    env: &Env,
+    admin: &Address,
+    token: &Address,
+    decimals: u32,
+    rate_oracle: &Address,
+) -> Result<(), ContractError> {
+    if decimals > 24 {
         return Err(ContractError::InvalidVaultInput);
     }
 
@@ -534,4 +536,261 @@ pub fn get_base_reserve(env: &Env) -> i128 {
         .persistent()
         .get(&MultiAssetDataKey::BaseReserve)
         .unwrap_or(0)
+}
+
+fn require_admin(env: &Env, admin: &Address) -> Result<(), ContractError> {
+    admin.require_auth();
+    let configured_admin: Address = env
+        .storage()
+        .persistent()
+        .get(&crate::constants::storage::ADMIN_ADDRESS)
+        .ok_or(ContractError::Unauthorized)?;
+    if *admin != configured_admin {
+        return Err(ContractError::Unauthorized);
+    }
+    Ok(())
+}
+
+/// Adds `token` to the admin-maintained token allowlist (#1327).
+pub fn allowlist_token(env: &Env, admin: &Address, token: &Address) -> Result<(), ContractError> {
+    require_admin(env, admin)?;
+    env.storage()
+        .persistent()
+        .set(&MultiAssetDataKey::TokenAllowlist(token.clone()), &true);
+    Ok(())
+}
+
+/// Removes `token` from the admin-maintained token allowlist (#1327).
+pub fn remove_allowlisted_token(
+    env: &Env,
+    admin: &Address,
+    token: &Address,
+) -> Result<(), ContractError> {
+    require_admin(env, admin)?;
+    env.storage()
+        .persistent()
+        .remove(&MultiAssetDataKey::TokenAllowlist(token.clone()));
+    Ok(())
+}
+
+/// Returns `true` if `token` is on the admin-maintained token allowlist (#1327).
+pub fn is_token_allowlisted(env: &Env, token: &Address) -> bool {
+    env.storage()
+        .persistent()
+        .get(&MultiAssetDataKey::TokenAllowlist(token.clone()))
+        .unwrap_or(false)
+}
+
+/// Configures a payment asset only if it is on the admin allowlist (#1327).
+pub fn configure_vetted_payment_asset(
+    env: &Env,
+    admin: &Address,
+    token: &Address,
+    decimals: u32,
+    rate_oracle: &Address,
+) -> Result<(), ContractError> {
+    require_admin(env, admin)?;
+    if !is_token_allowlisted(env, token) {
+        return Err(ContractError::UnsupportedToken);
+    }
+    add_payment_asset_inner(env, admin, token, decimals, rate_oracle)
+}
+
+/// Purchases `amount` keys using an allowlisted payment token with real
+/// inbound SEP-41 token transfer and before/after balance verification (#1327).
+pub fn buy_with_token(
+    env: &Env,
+    buyer: &Address,
+    key_id: &Address,
+    amount: u32,
+    token: &Address,
+    max_pay: i128,
+) -> Result<u32, ContractError> {
+    buyer.require_auth();
+
+    if amount == 0 || max_pay <= 0 {
+        return Err(ContractError::NotPositiveAmount);
+    }
+    if !is_token_allowlisted(env, token) {
+        return Err(ContractError::UnsupportedToken);
+    }
+
+    let config: PaymentAssetConfig = env
+        .storage()
+        .persistent()
+        .get(&MultiAssetDataKey::AssetConfig(token.clone()))
+        .ok_or(ContractError::UnsupportedToken)?;
+    if !config.is_active {
+        return Err(ContractError::UnsupportedToken);
+    }
+
+    let rate_view = get_asset_rate(env, token)?;
+    if rate_view.is_stale {
+        return Err(ContractError::OraclePriceNotSet);
+    }
+    let rate = rate_view.rate;
+
+    let sim = CreatorKeysContract::simulate_buy(env.clone(), key_id.clone(), amount);
+    let base_cost = sim.total_cost;
+    if base_cost <= 0 {
+        return Err(ContractError::NotPositiveAmount);
+    }
+
+    let numerator = base_cost
+        .checked_mul(10_000_000)
+        .ok_or(ContractError::Overflow)?;
+    let required_token_internal = numerator
+        .checked_add(rate - 1)
+        .ok_or(ContractError::Overflow)?
+        .checked_div(rate)
+        .ok_or(ContractError::Overflow)?;
+
+    let token_amount = from_internal(required_token_internal, config.decimals)?;
+    if token_amount > max_pay {
+        return Err(ContractError::SlippageExceeded);
+    }
+
+    // Measure actual received amount before updating any contract accounting.
+    common::token::transfer_in_checked(env, token, buyer, token_amount)
+        .map_err(|_| ContractError::UnsupportedToken)?;
+
+    let outcome = CreatorKeysContract::buy_keys_core(
+        env.clone(),
+        key_id.clone(),
+        buyer.clone(),
+        amount,
+        base_cost,
+        None,
+        None,
+        None,
+    )?;
+
+    let reserve_key = MultiAssetDataKey::AssetReserve(token.clone());
+    let current_asset_res: i128 = env.storage().persistent().get(&reserve_key).unwrap_or(0);
+    let new_asset_res = current_asset_res
+        .checked_add(token_amount)
+        .ok_or(ContractError::Overflow)?;
+    env.storage().persistent().set(&reserve_key, &new_asset_res);
+
+    let base_reserve_key = MultiAssetDataKey::BaseReserve;
+    let current_base_res: i128 = env
+        .storage()
+        .persistent()
+        .get(&base_reserve_key)
+        .unwrap_or(0);
+    let new_base_res = current_base_res
+        .checked_add(base_cost)
+        .ok_or(ContractError::Overflow)?;
+    env.storage()
+        .persistent()
+        .set(&base_reserve_key, &new_base_res);
+
+    crate::token_rescue::track_credit(
+        env,
+        token,
+        crate::token_rescue::TrackedBucket::Reserve,
+        token_amount,
+    )
+    .map_err(|_| ContractError::Overflow)?;
+
+    env.events().publish(
+        (
+            Symbol::new(env, BOUGHT_WITH_EVENT),
+            buyer.clone(),
+            key_id.clone(),
+        ),
+        BoughtWithEvent {
+            buyer: buyer.clone(),
+            key_id: key_id.clone(),
+            amount,
+            token: token.clone(),
+            token_paid: token_amount,
+            base_cost,
+        },
+    );
+
+    Ok(outcome.new_supply)
+}
+
+/// Sells 1 key and pays proceeds in an allowlisted payment token with checked
+/// outbound transfer and reserve accounting (#1327).
+pub fn sell_with_token(
+    env: &Env,
+    seller: &Address,
+    key_id: &Address,
+    token: &Address,
+    min_receive: i128,
+) -> Result<i128, ContractError> {
+    if min_receive < 0 {
+        return Err(ContractError::NotPositiveAmount);
+    }
+    if !is_token_allowlisted(env, token) {
+        return Err(ContractError::UnsupportedToken);
+    }
+
+    let config: PaymentAssetConfig = env
+        .storage()
+        .persistent()
+        .get(&MultiAssetDataKey::AssetConfig(token.clone()))
+        .ok_or(ContractError::UnsupportedToken)?;
+    if !config.is_active {
+        return Err(ContractError::UnsupportedToken);
+    }
+
+    let rate_view = get_asset_rate(env, token)?;
+    if rate_view.is_stale {
+        return Err(ContractError::OraclePriceNotSet);
+    }
+
+    let sim = CreatorKeysContract::simulate_sell(env.clone(), key_id.clone(), 1);
+    let base_proceeds = sim.total_cost;
+    if base_proceeds <= 0 {
+        return Err(ContractError::NotPositiveAmount);
+    }
+
+    let token_internal = base_proceeds
+        .checked_mul(10_000_000)
+        .ok_or(ContractError::Overflow)?
+        .checked_div(rate_view.rate)
+        .ok_or(ContractError::Overflow)?;
+    let payout = from_internal(token_internal, config.decimals)?;
+    if payout < min_receive {
+        return Err(ContractError::SlippageExceeded);
+    }
+
+    let reserve_key = MultiAssetDataKey::AssetReserve(token.clone());
+    let current_asset_res: i128 = env.storage().persistent().get(&reserve_key).unwrap_or(0);
+    if payout > current_asset_res {
+        return Err(ContractError::InsufficientBalance);
+    }
+
+    let base_reserve_key = MultiAssetDataKey::BaseReserve;
+    let current_base_res: i128 = env
+        .storage()
+        .persistent()
+        .get(&base_reserve_key)
+        .unwrap_or(0);
+    let new_base_res = current_base_res.saturating_sub(base_proceeds);
+
+    CreatorKeysContract::sell_key(env.clone(), key_id.clone(), seller.clone(), None)?;
+
+    env.storage()
+        .persistent()
+        .set(&reserve_key, &(current_asset_res - payout));
+    env.storage()
+        .persistent()
+        .set(&base_reserve_key, &new_base_res);
+
+    crate::token_rescue::track_debit(
+        env,
+        token,
+        crate::token_rescue::TrackedBucket::Reserve,
+        payout,
+    )
+    .map_err(|_| ContractError::Overflow)?;
+
+    common::token::transfer_checked(env, token, &env.current_contract_address(), seller, payout)
+        .map_err(|_| ContractError::UnsupportedToken)?;
+
+    Ok(payout)
 }

@@ -121,7 +121,8 @@ pub fn deposit(env: &Env, key_id: &Address, amount: i128) -> Result<(), BondErro
         return Err(BondError::BelowMinimumBond);
     }
     let token = xlm_token(env)?;
-    TokenClient::new(env, &token).transfer(key_id, &env.current_contract_address(), &amount);
+    common::token::transfer_in_checked(env, &token, key_id, amount)
+        .map_err(|_| BondError::UnsupportedToken)?;
     save_bond_value(env, bond_key, amount);
     token_rescue::track_credit(env, &token, TrackedBucket::Escrow, amount)
         .map_err(|_| BondError::Overflow)?;
